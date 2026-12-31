@@ -56,6 +56,7 @@ def emit_progress(args: argparse.Namespace, job_id: str, event: str, stage: str 
 
 def add_common_arguments(command: argparse.ArgumentParser, *, config_required: bool = True) -> None:
     command.add_argument("--config", required=config_required, help="配置 JSON 路径，使用 - 从标准输入读取")
+    command.add_argument("--warnings-dir", type=Path, help="警告报告目录，默认与 DOCX 同目录")
     command.add_argument("--progress", choices=["jsonl"], help="将阶段事件以 JSONL 写入标准错误")
     command.add_argument("--on-conflict", choices=["ask", "overwrite", "rename", "skip", "fail"], help="输出文件已存在时的处理方式")
     command.add_argument("--batch-errors", choices=["continue", "stop"], help="批量转换遇到错误时继续或停止")
@@ -205,7 +206,28 @@ def log_core_event(event: dict[str, Any], args: argparse.Namespace, logger: Json
     emit_progress(args, job_id, event_name, event.get("stage"), str(source), warningCount=event.get("warningCount"))
 
 
-def convert_one(source: Path, output: Path, config: dict[str, Any], args: argparse.Namespace, logger: JsonlLogger, job_id: str) -> dict[str, Any]:
+def warning_report_path(output: Path, warnings_dir: Path | None, output_root: Path | None = None) -> Path:
+    if warnings_dir is None:
+        return output.with_suffix(".warnings.json")
+    relative = output.relative_to(output_root) if output_root is not None else Path(output.name)
+    return (warnings_dir / relative).with_suffix(".warnings.json")
+
+
+def write_warning_report(path: Path, item: dict[str, Any]) -> None:
+    try:
+        report = str(path.resolve())
+        # Only failure reports include their own path in the on-disk JSON.
+        write_json_atomic(path, item if item["success"] else {**item, "warningReport": report})
+    except OSError as error:
+        raise CoreError("WARNING_REPORT_WRITE_FAILED", str(error), stage="write-output", category="output",
+                        suggestions=["选择可写的警告报告目录。"], recoverable=True) from error
+    item["warningReport"] = report
+
+
+def convert_one(
+    source: Path, output: Path, config: dict[str, Any], args: argparse.Namespace,
+    logger: JsonlLogger, job_id: str, *, report_path: Path,
+) -> dict[str, Any]:
     started = time.perf_counter()
     source = source.resolve()
     output = output.resolve()
@@ -226,9 +248,7 @@ def convert_one(source: Path, output: Path, config: dict[str, Any], args: argpar
         "objects": objects,
         "durationMs": round((time.perf_counter() - started) * 1000),
     }
-    report_path = output.with_suffix(".warnings.json")
-    write_json_atomic(report_path, {"success": True, **item})
-    item["warningReport"] = str(report_path.resolve())
+    write_warning_report(report_path, item)
     logger.log("INFO", "file_completed", component="cli", file=str(source), stage="completed", duration_ms=item["durationMs"], details=objects)
     emit_progress(args, job_id, "completed", "completed", str(source), durationMs=item["durationMs"])
     return item
@@ -260,7 +280,8 @@ def run_convert(args: argparse.Namespace, config: dict[str, Any], logger: JsonlL
         return EXIT_OK
     if output.exists() and policy == "fail":
         raise CoreError("OUTPUT_EXISTS", f"输出文件已存在：{output.name}", stage="write-output", category="output", suggestions=["选择其他输出路径，或使用 --on-conflict overwrite、rename 或 skip。"], recoverable=True)
-    item = convert_one(source, output, config, args, logger, job_id)
+    report_path = warning_report_path(output, args.warnings_dir)
+    item = convert_one(source, output, config, args, logger, job_id, report_path=report_path)
     emit({
         "success": True,
         "command": "convert",
@@ -371,18 +392,22 @@ def run_batch(args: argparse.Namespace, config: dict[str, Any], logger: JsonlLog
                 break
             continue
         reserved.add(str(output).lower())
+        report_path = warning_report_path(output, args.warnings_dir, output_root)
         try:
-            item = convert_one(source, output, config, args, logger, job_id)
+            item = convert_one(source, output, config, args, logger, job_id, report_path=report_path)
             warnings.extend(item["warnings"])
             warning_reports.append(item["warningReport"])
             outputs.append(item["output"])
         except Exception as error:
             structured = error_for_exception(error, job_id, source)
-            report_path = output.with_suffix(".warnings.json")
-            item = {"source": str(source), "output": str(output), "success": False, "skipped": False, "error": structured["message"], "errorObject": structured, "warnings": [], "config": config_metadata(config), "jobId": job_id, "warningReport": str(report_path.resolve())}
-            write_json_atomic(report_path, {"success": False, **item})
-            warning_reports.append(item["warningReport"])
+            item = {"source": str(source), "output": str(output), "success": False, "skipped": False, "error": structured["message"], "errorObject": structured, "warnings": [], "config": config_metadata(config), "jobId": job_id}
             errors.append(structured)
+            if structured["code"] != "WARNING_REPORT_WRITE_FAILED":
+                try:
+                    write_warning_report(report_path, item)
+                    warning_reports.append(item["warningReport"])
+                except CoreError as report_error:
+                    errors.append(error_for_exception(report_error, job_id, source))
             logger.log("ERROR", "file_failed", component="cli", file=str(source), stage=structured.get("stage"), code=structured.get("code"), message=structured.get("message", ""), details={"category": structured.get("category")})
             emit_progress(args, job_id, "error", structured.get("stage"), str(source), code=structured.get("code"), message=structured.get("message"))
         items.append(item)

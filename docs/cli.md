@@ -4,12 +4,12 @@ CLI 不依赖 Electron，可以在项目根目录独立运行。
 
 ```powershell
 python cli/md2docx.py convert input.md --config profile.json --output result.docx
-python cli/md2docx.py batch .\docs --config profile.json --output .\dist
+python cli/md2docx.py batch .\docs --config profile.json --output-dir .\dist --warnings-dir .\reports
 python cli/md2docx.py doctor
 python cli/md2docx.py --version
 python cli/md2docx.py doctor --json
 python cli/md2docx.py convert input.md --config - --output result.docx --progress jsonl
-python cli/md2docx.py batch .\docs --config profile.json --output .\dist --on-conflict rename --batch-errors stop
+python cli/md2docx.py batch .\docs --config profile.json --output-dir .\dist --on-conflict rename --batch-errors stop
 python cli/md2docx.py batch --input-list .\inputs.json --config profile.json --output-dir .\dist --progress jsonl
 ```
 
@@ -34,7 +34,11 @@ python cli/md2docx.py batch --input-list .\inputs.json --config profile.json --o
 
 输出冲突策略通过 `--on-conflict` 指定：`ask`、`overwrite`、`rename`、`skip`、`fail`。单文件命令默认使用 `ask`，遇到已存在输出时返回结构化错误，不会阻塞等待输入；批量命令默认使用 `skip`，适合无人值守运行。批量错误策略通过 `--batch-errors continue|stop` 指定，默认继续并汇总。
 
-成功转换会在 DOCX 同目录生成同名 `.warnings.json` 报告。报告包含成功状态、输入/输出路径、配置元数据、配置快照、对象统计和警告。批量失败项有单独的报告写入路径，单文件在参数、配置、输入或转换阶段失败时不保证生成报告；已存在的输出文件被跳过时不会覆盖原文件。
+默认在 DOCX 旁生成同名 `.warnings.json` 报告。`convert` 和 `batch` 可用 `--warnings-dir .\reports` 将报告单独存放。命令会自动创建报告目录，不会移动或清理旧目录中的报告。再次写入同一路径时会更新对应的报告。
+
+批量转换的成功和失败报告都保留输出目录的相对子目录。例如，`dist/a/note.docx` 对应 `reports/a/note.warnings.json`。使用 `--input-list` 或 `--on-conflict rename` 时，报告随最终的 DOCX 文件名重命名。结果中的 `items[].warningReport` 和 `warningReports` 返回报告的绝对路径。跳过的文件不生成报告。
+
+成功报告包含输入/输出路径、配置元数据、配置快照、对象统计和警告。单文件在参数、配置、输入或转换阶段失败时不保证生成报告。
 
 DOCX 先在临时文件中处理并校验，再替换正式输出；CLI 随后写报告。DOCX 与报告分别采用原子替换，但不是同一个跨文件事务，因此报告写入失败时，正式 DOCX 可能已经存在。调用者应结合结果与产物状态处理，而不是把任何失败都等同于“未产生文件”。
 
